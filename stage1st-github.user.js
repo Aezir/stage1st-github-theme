@@ -2,7 +2,7 @@
 // @name         Stage1st GitHub 风格
 // @namespace    https://stage1st.com/themes/github
 // @author       XX NB（原脚本）
-// @version      0.3.0
+// @version      0.3.1
 // @description  把 Stage1st 帖子组织为 GitHub Discussions 风格的板块、主题列表和讨论详情，支持浅色、深色和跟随系统。
 // @match        *://stage1st.com/*
 // @match        *://*.stage1st.com/*
@@ -17,8 +17,9 @@
   "use strict";
   // Based on Stage1st 企业微信主题 0.2.3 by XX NB (MIT).
   // https://greasyfork.org/zh-CN/scripts/607161
-  const SCRIPT_VERSION = "0.3.0";
+  const SCRIPT_VERSION = "0.3.1";
   const THEME_PAGE_TITLE = "Stage1st";
+  const FORUM_VERIFICATION_MESSAGE = "论坛要求安全验证，请在原版页面完成验证后重试";
 
   /* === src/config.js === */
   const STYLE_ID = "s1-wecom-theme";
@@ -1737,12 +1738,12 @@
     };
   }
 
-  function parseForumHtml(html, fidHint = "") {
+  function parseForumHtml(html, fidHint = "", page = 1) {
     const str = String(html || "");
     const formhashMatch = str.match(/name="formhash"\s+value="([a-f0-9]+)"/i) || str.match(/formhash=([a-f0-9]+)/i);
-    const titleMatch = str.match(/<title>([\s\S]*?)\s*-\s*Stage1st/i);
+    const titleMatch = str.match(/<title>([\s\S]*?)\s*-\s*stage1(?:st)?\b/i);
     const threads = [];
-    const tbodyRegex = /<tbody\s+id="(stickthread|normalthread)_(\d+)"[^>]*>([\s\S]*?)<\/tbody>/gi;
+    const tbodyRegex = /<tbody\b[^>]*\bid=["'](stickthread|normalthread)_(\d+)["'][^>]*>([\s\S]*?)<\/tbody>/gi;
     let m;
     while ((m = tbodyRegex.exec(str)) !== null) {
       const displayorder = m[1] === "stickthread" ? 1 : 0;
@@ -1776,23 +1777,27 @@
         previewText: ""
       });
     }
+    const hasThreadList = /<(?:div|table)\b[^>]*\bid=["']threadlist(?:tableid)?["']/i.test(str);
+    const errorMessage = !threads.length && !hasThreadList
+      ? (getDomParser()?.(str)?.querySelector("#messagetext")?.textContent.trim() || "论坛未返回有效的主题列表")
+      : null;
     return {
       fid: String(fidHint || ""),
       forumName: titleMatch ? stripHtmlTags(titleMatch[1]) : `板块 ${fidHint}`,
-      page: 1,
+      page,
       tpp: 50,
       totalThreads: threads.length,
       threadtypes: [],
       sublist: [],
       threads,
       formhash: formhashMatch ? formhashMatch[1] : "",
-      errorMessage: threads.length ? null : (/维护|无权|登录/.test(str) ? "板块需要登录或权限访问" : null)
+      errorMessage
     };
   }
 
   function parseFavoriteHtml(html) {
     const items = [];
-    const re = /<li\s+id="fav_(\d+)"[^>]*>([\s\S]*?)<\/li>/gi;
+    const re = /<li\b[^>]*\bid=["']fav_(\d+)["'][^>]*>([\s\S]*?)<\/li>/gi;
     let m;
     while ((m = re.exec(String(html || ""))) !== null) {
       const block = m[2];
@@ -1813,7 +1818,7 @@
 
   function parseNoticeHtml(html) {
     const items = [];
-    const re = /<dl\s+class="cl"[^>]*notice="(\d+)"[^>]*>([\s\S]*?)<\/dl>/gi;
+    const re = /<dl\b[^>]*\bnotice=["'](\d+)["'][^>]*>([\s\S]*?)<\/dl>/gi;
     let m;
     while ((m = re.exec(String(html || ""))) !== null) {
       const block = m[2];
@@ -1938,10 +1943,11 @@
 
   function bootstrapFromDocument(doc, win) {
     if (!doc) return null;
-    const uid = String(win?.discuz_uid || "0");
+    const userLink = doc.querySelector("#um .vwmy a, #um strong a");
+    const profileUid = userLink?.getAttribute("href")?.match(/(?:space-uid-|[?&]uid=)(\d+)/)?.[1];
+    const uid = String(profileUid || win?.discuz_uid || "0");
     const formhashInput = doc.querySelector('input[name="formhash"]');
     const formhash = formhashInput?.value || "";
-    const userLink = doc.querySelector("#um .vwmy a, #um strong a");
     const username = userLink ? userLink.textContent.trim() : "";
     const pmBadge = doc.querySelector("#pm_ntc.new");
     const promptBadge = doc.querySelector("#myprompt.new");
@@ -2179,6 +2185,16 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  class ForumVerificationError extends Error {
+    constructor() {
+      super(FORUM_VERIFICATION_MESSAGE);
+    }
+  }
+
+  function isForumVerificationHtml(html) {
+    return html.includes("CF_APP_WAF") && /\bid=["'](?:h5_)?captcha-element["']/.test(html);
+  }
+
   function createStage1stApi({
     fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
     baseUrl = typeof location !== "undefined" && /^https?:$/i.test(location.protocol) ? location.origin : "https://stage1st.com",
@@ -2233,6 +2249,10 @@
         } finally {
           releaseSlot();
         }
+        if (!res.ok && res.headers.get("Content-Type")?.includes("text/html") &&
+            isForumVerificationHtml(await res.clone().text())) {
+          throw new ForumVerificationError();
+        }
         if ((res.status === 503 || res.status === 429) && attempt < maxRetries) {
           attempt += 1;
           await sleep(retryBaseDelayMs * Math.pow(2.5, attempt - 1));
@@ -2249,23 +2269,31 @@
     }
 
     async function fetchJson(relPath) {
-      const res = await requestRaw(relPath, {
+      const text = await fetchText(relPath, {
+        cache: "no-store",
         headers: { Accept: "application/json, text/plain, */*" }
       });
-      const text = await res.text();
       try {
         return JSON.parse(text);
       } catch {
-        const err = new Error("Invalid JSON response");
-        err.status = res.status;
-        err.bodyPreview = text.slice(0, 120);
-        throw err;
+        throw new Error("论坛未返回有效的 JSON 数据");
       }
     }
 
     async function fetchText(relPath, options = {}) {
       const res = await requestRaw(relPath, options);
-      return await res.text();
+      const text = await res.text();
+      if (isForumVerificationHtml(text)) throw new ForumVerificationError();
+      return text;
+    }
+
+    async function fetchAccountPage(relPath) {
+      const html = await fetchText(relPath, { cache: "no-store" });
+      const page = getDomParser()?.(html);
+      const notice = page?.querySelector("#messagetext")?.textContent.trim();
+      if (notice) throw new Error(notice);
+      if (page?.querySelector('form[id^="loginform"]')) throw new Error("请先登录查看");
+      return html;
     }
 
     async function cached(key, ttlMs, loader, { force = false } = {}) {
@@ -2277,26 +2305,22 @@
       if (!force && inFlight.has(key)) {
         return inFlight.get(key);
       }
-      const promise = (async () => {
-        try {
-          const data = await loader();
-          ttlCache.set(key, { ts: Date.now(), data });
-          return data;
-        } finally {
-          inFlight.delete(key);
-        }
-      })();
+      const promise = Promise.resolve().then(loader).then((data) => {
+        if (inFlight.get(key) === promise) ttlCache.set(key, { ts: Date.now(), data });
+        return data;
+      }).finally(() => {
+        if (inFlight.get(key) === promise) inFlight.delete(key);
+      });
       inFlight.set(key, promise);
       return promise;
     }
 
     function clearCache(prefix = "") {
-      if (!prefix) {
-        ttlCache.clear();
-        return;
-      }
-      for (const k of ttlCache.keys()) {
-        if (k.startsWith(prefix)) ttlCache.delete(k);
+      for (const cache of [ttlCache, inFlight]) {
+        if (!prefix) cache.clear();
+        else for (const key of cache.keys()) {
+          if (key.startsWith(prefix)) cache.delete(key);
+        }
       }
     }
 
@@ -2334,24 +2358,25 @@
             if (orderby) qs.set("orderby", String(orderby));
             try {
               const json = await fetchJson(`api/mobile/index.php?${qs.toString()}`);
-              return normalizeForumDisplay(json, f);
-            } catch (err) {
-              // Fallback to HTML if Mobile API returns 503 or malformed output
-              const htmlQs = new URLSearchParams({
-                mod: "forumdisplay",
-                fid: f,
-                page: String(p)
-              });
-              if (typeid) {
-                htmlQs.set("filter", "typeid");
-                htmlQs.set("typeid", String(typeid));
-              } else if (filter) {
-                htmlQs.set("filter", String(filter));
+              if (Array.isArray(json?.Variables?.forum_threadlist) || json?.Message) {
+                const result = normalizeForumDisplay(json, f);
+                if (result.errorMessage || result.threads.length || p > 1 || typeid || filter || !result.totalThreads) {
+                  return result;
+                }
               }
-              if (orderby) htmlQs.set("orderby", String(orderby));
-              const html = await fetchText(`forum.php?${htmlQs.toString()}`);
-              return parseForumHtml(html, f);
+            } catch (err) {
+              if (err instanceof ForumVerificationError) throw err;
             }
+            const htmlQs = new URLSearchParams({ mod: "forumdisplay", fid: f, page: String(p) });
+            if (typeid) {
+              htmlQs.set("filter", "typeid");
+              htmlQs.set("typeid", String(typeid));
+            } else if (filter) {
+              htmlQs.set("filter", String(filter));
+            }
+            if (orderby) htmlQs.set("orderby", String(orderby));
+            const html = await fetchText(`forum.php?${htmlQs.toString()}`, { cache: "no-store" });
+            return parseForumHtml(html, f, p);
           },
           { force }
         );
@@ -2452,16 +2477,17 @@
               timeText: item.dateline || ""
             }));
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof ForumVerificationError) throw err;
           /* fallback to HTML below */
         }
-        const html = await fetchText(`home.php?mod=space&do=favorite&type=thread&page=${p}`);
+        const html = await fetchAccountPage(`home.php?mod=space&do=favorite&type=thread&page=${p}`);
         return parseFavoriteHtml(html);
       },
 
       async getNotices(page = 1) {
         const p = Math.max(1, Number(page) || 1);
-        const html = await fetchText(`home.php?mod=space&do=notice&view=mypost&page=${p}`);
+        const html = await fetchAccountPage(`home.php?mod=space&do=notice&view=mypost&page=${p}`);
         return parseNoticeHtml(html);
       },
 
@@ -6013,11 +6039,15 @@
       return `<div class="s1w-empty-state">加载中…</div>`;
     }
     if (state.listError) {
-      return `<div class="s1w-empty-state"><span>${escapeHtml(state.listError)}</span></div>`;
+      const verifyButton = state.listError === FORUM_VERIFICATION_MESSAGE
+        ? '<button type="button" class="s1w-btn-secondary" data-action="verify-forum">打开原版页面</button>'
+        : "";
+      return `<div class="s1w-empty-state"><span>${escapeHtml(state.listError)}</span>${verifyButton}</div>`;
     }
     const items = state.listItems || [];
     if (!items.length) {
-      return `<div class="s1w-empty-state">暂无内容</div>`;
+      const emptyText = { fav: "暂无收藏", notif: "暂无提醒", history: "暂无浏览记录", search: "没有匹配的帖子" };
+      return `<div class="s1w-empty-state">${emptyText[state.navTab] || "暂无主题"}</div>`;
     }
 
     const lastReadMap = state.lastReadMap || {};
@@ -6814,12 +6844,13 @@
       listFid: initialRoute.fid || readStorage(STORAGE_KEYS.lastFid, "6") || "6",
       activeBoardName: "动漫论坛",
       listFilter: "all",
+      searchQuery: "",
       activeTypeId: initialRoute.typeid || "",
       threadtypes: [],
       listPage: 1,
       hasMoreList: false,
       listItems: [],
-      listLoading: false,
+      listLoading: true,
       listError: null,
       activeTid: initialRoute.tid || "",
       threadPage: initialRoute.page || 1,
@@ -6851,6 +6882,7 @@
 
     let rootEl = null;
     let listRequestId = 0;
+    let nativeBoard = null;
     let originalTitle = document.title || "Stage1st";
     let suppressPrevAutoLoadUntil = 0;
 
@@ -7486,7 +7518,15 @@
           if (state.activeTypeId) opts.typeid = state.activeTypeId;
           if (state.listFilter === "latest") opts.orderby = "dateline";
           if (state.listFilter === "digest") opts.filter = "digest";
-          res = await api.getForumDisplay(requestedFid, opts);
+          const currentNativeBoard = nativeBoard?.fid === requestedFid && nativeBoard.page === opts.page &&
+            nativeBoard.typeid === (opts.typeid || "") && !opts.filter && !opts.orderby ? nativeBoard : null;
+          try {
+            res = await api.getForumDisplay(requestedFid, opts);
+          } catch (err) {
+            if (!currentNativeBoard || !(err instanceof ForumVerificationError)) throw err;
+            res = currentNativeBoard;
+          }
+          if (!res.errorMessage && !res.threads.length && currentNativeBoard) res = currentNativeBoard;
           if (requestId !== listRequestId) return;
           if (res.forumName) state.activeBoardName = res.forumName;
         }
@@ -7508,7 +7548,8 @@
         }
       } catch (err) {
         if (requestId === listRequestId) {
-          state.listError = `加载失败: ${err.message || "网络异常"}`;
+          state.listError = err instanceof ForumVerificationError
+            ? err.message : `加载失败：${err.message || "网络异常"}`;
           state.hasMoreList = false;
         }
       } finally {
@@ -7578,7 +7619,33 @@
         }
       } catch (err) {
         if (requestId === listRequestId) {
-          state.listError = state.user.uid === "0" ? "请先登录查看" : `加载失败: ${err.message}`;
+          state.listError = err instanceof ForumVerificationError ? err.message : `加载失败：${err.message}`;
+        }
+      } finally {
+        if (requestId === listRequestId) {
+          state.listLoading = false;
+          renderListOnly();
+        }
+      }
+    }
+
+    async function loadSearchResults(query) {
+      const requestId = ++listRequestId;
+      showListPane({ syncUrl: true });
+      state.navTab = "search";
+      state.searchQuery = query;
+      state.listError = null;
+      state.hasMoreList = false;
+      state.drawerOpen = false;
+      state.listLoading = true;
+      state.listItems = [];
+      renderAllPanels();
+      try {
+        const results = await api.searchForum(query, state.user.formhash);
+        if (requestId === listRequestId) state.listItems = results;
+      } catch (err) {
+        if (requestId === listRequestId) {
+          state.listError = err instanceof ForumVerificationError ? err.message : `搜索失败：${err.message}`;
         }
       } finally {
         if (requestId === listRequestId) {
@@ -8466,23 +8533,45 @@
     }
 
     async function refreshSessionAfterAuthChange() {
+      const requestId = ++listRequestId;
+      nativeBoard = null;
+      api.clearCache();
       state.selfProfile = null;
+      state.listItems = [];
+      state.listError = null;
+      state.listLoading = true;
+      state.hasMoreList = false;
+      state.activeThread = null;
+      state.posts = [];
+      renderAllPanels();
+      let sessionError = null;
       try {
         const idx = await api.getForumIndex({ force: true });
         if (idx?.user) state.user = idx.user;
         if (idx?.categories?.length) state.categories = idx.categories;
         if (idx?.boards?.length) state.boards = idx.boards;
-      } catch {
+      } catch (err) {
         state.user = { uid: "0", username: "", avatar: "", formhash: "", unreadCount: 0 };
+        sessionError = err.message;
       }
       renderAllPanels();
-      const curListFid = state.listFid || state.activeFid;
-      if (state.navTab === "msg" && curListFid) {
-        await loadBoardList(curListFid, { force: true });
+      if (requestId === listRequestId) {
+        if (state.navTab === "msg") {
+          await loadBoardList(state.listFid || state.activeFid, { force: true });
+        } else if (state.navTab === "search") {
+          await loadSearchResults(state.searchQuery);
+        } else if (sessionError && state.navTab !== "history") {
+          state.listLoading = false;
+          state.listError = sessionError;
+          renderListOnly();
+        } else {
+          await loadSpecialTab(state.navTab);
+        }
       }
-      if (state.activeTid) {
+      if (state.activeTid && rootEl?.querySelector(".s1w-shell.show-thread")) {
         await loadThread(state.activeTid, state.loadedMinPage || 1, { pushUrl: false, force: true });
       }
+      return sessionError;
     }
 
     function openAccountLoginModal(prefillName = "") {
@@ -8557,7 +8646,11 @@
             return;
           }
           closeModal();
-          await refreshSessionAfterAuthChange();
+          const sessionError = await refreshSessionAfterAuthChange();
+          if (!state.user.uid || state.user.uid === "0") {
+            showToast(sessionError || "论坛未确认登录，请在原版页面检查登录状态");
+            return;
+          }
           if (shouldSave) {
             state.savedAccounts = upsertSavedAccount({
               uid: state.user.uid || "0",
@@ -8607,7 +8700,11 @@
           if (!res.requiresSeccode) openAccountLoginModal(target.loginName || target.username);
           return;
         }
-        await refreshSessionAfterAuthChange();
+        const sessionError = await refreshSessionAfterAuthChange();
+        if (!state.user.uid || state.user.uid === "0") {
+          showToast(sessionError || "论坛未确认账号切换，请在原版页面检查登录状态");
+          return;
+        }
         state.savedAccounts = upsertSavedAccount({
           ...target,
           uid: state.user.uid || target.uid,
@@ -8628,8 +8725,8 @@
       }
       state.user = { uid: "0", username: "", avatar: "", formhash: "", unreadCount: 0 };
       state.selfProfile = null;
-      await refreshSessionAfterAuthChange();
-      showToast("已退出当前账号");
+      const sessionError = await refreshSessionAfterAuthChange();
+      showToast(sessionError || (state.user.uid === "0" ? "已退出当前账号" : "论坛未确认退出，请在原版页面检查登录状态"));
     }
 
     async function handleFileUploads(fileList) {
@@ -9339,6 +9436,10 @@
           loadSpecialTab("history");
         } else if (act === "exit-search") {
           loadBoardList(state.listFid || state.activeFid);
+        } else if (act === "verify-forum") {
+          const nativePath = state.navTab === "fav" ? "home.php?mod=space&do=favorite&type=thread"
+            : state.navTab === "notif" ? "home.php?mod=space&do=notice&view=mypost" : "";
+          location.assign(nativePath ? BASE_PATH + nativePath : buildBoardUrl(state.listFid || state.activeFid));
         } else if (act === "load-more-list") {
           state.listPage += 1;
           loadBoardList(state.listFid || state.activeFid, { append: true });
@@ -9421,31 +9522,11 @@
         }
       });
 
-      rootEl.addEventListener("submit", async (e) => {
+      rootEl.addEventListener("submit", (e) => {
         if (!e.target.matches(".s1w-search-form")) return;
         e.preventDefault();
         const q = e.target.querySelector(".s1w-search-input")?.value.trim() || "";
-        if (!q) return;
-        const requestId = ++listRequestId;
-        showListPane({ syncUrl: true });
-        state.navTab = "search";
-        state.listError = null;
-        state.hasMoreList = false;
-        state.drawerOpen = false;
-        state.listLoading = true;
-        state.listItems = [];
-        renderAllPanels();
-        try {
-          const results = await api.searchForum(q, state.user.formhash);
-          if (requestId === listRequestId) state.listItems = results;
-        } catch (err) {
-          if (requestId === listRequestId) state.listError = `搜索失败: ${err.message}`;
-        } finally {
-          if (requestId === listRequestId) {
-            state.listLoading = false;
-            renderListOnly();
-          }
-        }
+        if (q) loadSearchResults(q);
       });
 
       rootEl.addEventListener("keydown", (e) => {
@@ -9585,10 +9666,19 @@
     }
 
     async function mount() {
+      if (!document.body) return;
+      if (document.querySelector("#captcha-element, #h5_captcha-element") &&
+          isForumVerificationHtml(document.documentElement.outerHTML)) return;
       if (document.title && document.title !== THEME_PAGE_TITLE) originalTitle = document.title;
+      const boardQuery = new URL(initialHref).searchParams;
+      const filter = boardQuery.get("filter");
+      if (initialRoute.type === "board" && document.querySelector("#threadlisttableid") &&
+          (!filter || filter === "typeid") && !boardQuery.has("orderby")) {
+        const board = parseForumHtml(document.documentElement.outerHTML, initialRoute.fid, initialRoute.page);
+        if (board.threads.length) nativeBoard = { ...board, typeid: initialRoute.typeid || "" };
+      }
       injectStyle();
       applyThemeAndLock();
-      if (!document.body) return;
 
       const boot = bootstrapFromDocument(document, window);
       if (boot?.user) {
@@ -9605,6 +9695,7 @@
       bindEvents();
       renderAllPanels();
 
+      const initialRequestId = listRequestId;
       // Load initial data sequentially/gently to avoid 503 rate limits
       try {
         const idx = await api.getForumIndex();
@@ -9624,7 +9715,7 @@
         }));
       }
 
-      await loadBoardList(state.activeFid);
+      if (initialRequestId === listRequestId) await loadBoardList(state.activeFid);
       if (initialRoute.type === "thread" && initialRoute.tid) {
         const saved = initialRoute.page === 1 ? state.lastReadMap?.[String(initialRoute.tid)] : null;
         await loadThread(initialRoute.tid, saved?.page || initialRoute.page, {
@@ -9643,7 +9734,6 @@
     }
 
     injectStyle();
-    applyThemeAndLock();
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", mount, { once: true });
     } else {
